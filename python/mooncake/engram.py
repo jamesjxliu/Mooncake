@@ -1,4 +1,4 @@
-"""Immutable byte tables with synchronous host and stream-ordered CUDA lookup.
+"""Immutable byte tables with CPU, CUDA and Ascend lookup.
 
 The table API deliberately knows nothing about embedding dtypes or model layers.
 """
@@ -45,9 +45,11 @@ class EngramStoreConfig:
     num_callers: int | None = None
     max_lookup_rows: int | None = None
     timeout: float = 300
+    memory_engine_config: str | None = None
+    manifest_dir: str | None = None
 
     def __post_init__(self):
-        if self.backend not in ("local", "deepep_rdma"):
+        if self.backend not in ("local", "deepep_rdma", "memfabric_host"):
             raise ValueError(f"Unsupported Engram backend: {self.backend!r}")
         if type(self.persistent) is not bool:
             raise ValueError("persistent must be a bool")
@@ -63,6 +65,38 @@ class EngramStoreConfig:
             or self.timeout <= 0
         ):
             raise ValueError("timeout must be finite and positive")
+        if self.backend == "memfabric_host":
+            for name in ("memory_engine_config", "manifest_dir"):
+                value = getattr(self, name)
+                if not isinstance(value, (str, os.PathLike)) or not os.fspath(value):
+                    raise ValueError(f"memfabric_host requires {name}")
+            if type(self.group_size) is not int or self.group_size < 1:
+                raise ValueError("group_size must be the positive owner count")
+            if self.shard_id is not None and (
+                type(self.shard_id) is not int
+                or not 0 <= self.shard_id < self.group_size
+            ):
+                raise ValueError("shard_id must be an owner index or None for readers")
+            if type(self.max_lookup_rows) is not int or self.max_lookup_rows < 1:
+                raise ValueError("max_lookup_rows must be a positive integer")
+            for name in (
+                "local_dir",
+                "assignment",
+                "group_id",
+                "node_id",
+                "model_key",
+                "caller_id",
+                "num_callers",
+            ):
+                if getattr(self, name) is not None:
+                    raise ValueError(f"memfabric_host does not use {name}")
+            if not self.persistent or self.timeout != 300:
+                raise ValueError(
+                    "memfabric_host does not use persistence or timeout overrides"
+                )
+            return
+        if self.memory_engine_config is not None or self.manifest_dir is not None:
+            raise ValueError("MemoryEngine options require backend='memfabric_host'")
         if self.backend == "local":
             if self.local_dir is None:
                 raise ValueError("Local Engram tables require local_dir")
@@ -119,7 +153,9 @@ class EngramStore:
     are released on close or process exit. CPU lookup is synchronous. CUDA
     lookup enqueues the complete operation on the supplied stream, including
     completion, and returns None. ``EngramStoreConfig`` selects the
-    node-sharded DeepEP backend; ``store_client`` remains an unsupported
+    node-sharded DeepEP or MemoryEngine Host backend. The latter supports
+    synchronous lookup and stream-ordered lookup_device for mapped peers;
+    ``store_client`` remains an unsupported
     reserved argument.
     """
 
@@ -172,7 +208,11 @@ class EngramStore:
                 raise ValueError("Invalid table size")
             self._specs[name] = {"num_rows": n, "row_bytes": r}
         self._root = None
-        if config.backend == "local":
+        if config.backend == "memfabric_host":
+            from ._engram.remote.memfabric import HostBackend
+
+            self._remote = HostBackend(config, namespace, self._specs)
+        elif config.backend == "local":
             self._root = Path(config.local_dir).resolve()
             if self._persistent:
                 self._root /= hashlib.sha256(namespace.encode()).hexdigest()
@@ -192,11 +232,24 @@ class EngramStore:
 
     @property
     def shard_id(self):
+        if self._config.backend == "memfabric_host":
+            return self._config.shard_id
         return None if self._assignment is None else self._assignment.shard_id
 
     @property
     def group_size(self):
+        if self._config.backend == "memfabric_host":
+            return self._config.group_size
         return None if self._assignment is None else self._assignment.group_size
+
+    def publish_shard(self, local_tables):
+        """Publish this MemoryEngine owner's row ranges once all tables are loaded."""
+        with self._lock:
+            if self._closed or self._config.backend != "memfabric_host":
+                raise RuntimeError(
+                    "publish_shard requires an open memfabric_host store"
+                )
+            self._remote.publish_shard(local_tables)
 
     def populate_and_sync(self, local_tables, *, table_owners):
         """Publish this node's byte tables, connect, and wait for group readiness.
@@ -205,11 +258,11 @@ class EngramStore:
         All local callers share one CPU allocation; input rows may be released
         after return. Weights and placement remain immutable until close.
         """
-        from ._engram.remote.deepep_rdma.backend import DeepEPBackend
-
         with self._lock:
             if self._assignment is None:
                 raise RuntimeError("populate_and_sync requires backend='deepep_rdma'")
+            from ._engram.remote.deepep_rdma.backend import DeepEPBackend
+
             if self._closed or self._remote is not None or self._mappings:
                 raise RuntimeError("populate_and_sync requires a fresh EngramStore")
             self._assignment.check()
@@ -261,6 +314,8 @@ class EngramStore:
         unique per deployment. Returns after all shards have registered and
         connected. Remote lookup keeps the existing stream-ordered byte API.
         """
+        if self._config.backend == "memfabric_host":
+            raise RuntimeError("MemoryEngine owners use publish_shard")
         if self._assignment is not None:
             raise RuntimeError("Configured remote stores use populate_and_sync")
         from ._engram.remote.deepep_rdma.backend import DeepEPBackend
@@ -299,6 +354,8 @@ class EngramStore:
 
     def populate(self, table_id, rows):
         with self._lock:
+            if self._config.backend == "memfabric_host":
+                raise RuntimeError("MemoryEngine owners use publish_shard")
             if self._assignment is not None or self._remote is not None:
                 raise RuntimeError("Use populate_and_sync for remote tables")
             spec = self._spec(table_id)
@@ -380,6 +437,28 @@ class EngramStore:
                 mapping, array = None, np.empty((0, spec["row_bytes"]), np.uint8)
             self._mappings[name] = (mapping, array)
         return self._mappings[name][1]
+
+    def lookup_device(
+        self, table_id, row_ids, output, *, scales=None, allow_graph=False
+    ):
+        """Enqueue a single-table gather on the current Ascend stream.
+
+        By default output contains raw uint8 rows. Supplying contiguous uint8
+        E8M0 scales [rows, 8] decodes signed INT8 groups of 32 to BF16.
+
+        Single-owner device_sdma only. IDs are table-relative. Out-of-range
+        IDs leave output rows unchanged. Use lookup() for strict validation.
+        The caller orders producers and consumers on the selected stream.
+        To capture, set allow_graph=True for both eager warmup and capture.
+        Keep the owner, reader and captured storage alive until the last
+        replay finishes. Never replay a graph after closing its reader.
+        """
+        with self._lock:
+            if self._closed or self._config.backend != "memfabric_host":
+                raise RuntimeError("Device lookup requires an open MemoryEngine store")
+            self._remote.lookup_device(
+                table_id, row_ids, output, scales=scales, allow_graph=allow_graph
+            )
 
     def lookup(self, table_ids, row_ids, output, *, stream=None, offsets=None):
         """Read [T,K] IDs into byte rows [T,K,R], preserving rows with ID -1.
@@ -509,6 +588,9 @@ class EngramStore:
         with self._lock:
             if self._closed:
                 return
+            if self._remote is not None and self._config.backend == "memfabric_host":
+                self._remote.close()
+                self._remote = None
             if self._remote is not None:
                 try:
                     self._remote.close()
