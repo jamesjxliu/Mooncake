@@ -54,6 +54,9 @@ class MemoryEngine {
     // membership or the amount of physical memory backing the window.
     virtual Status GetGvaByRank(uint32_t rank, MemoryEngineMemType type,
                                 void **gva) const = 0;
+    // Translate one mapped GVA on the joined SDMA device. The caller owns
+    // allocation bounds and must quiesce all users before Leave.
+    virtual Status GetDeviceVa(void *gva, void **deviceVa) const = 0;
     virtual uint32_t GetLocalRank() const = 0;
 
     // Synchronous. Entries must be independent and refer to live buffers.

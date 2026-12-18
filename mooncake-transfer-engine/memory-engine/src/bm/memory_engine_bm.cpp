@@ -150,6 +150,7 @@ Status MemoryEngineBm::Create(const MemoryEngineConfig &config,
                    << ", device GiB: " << config.deviceMemSizeGiB << ".";
         return Status::Memory("Failed to create the BM memory pool.");
     }
+    instance->mSdma = config.transport == MemoryEngineTransport::DEVICE_SDMA;
     engine = std::move(instance);
     return Status::OK();
 }
@@ -212,6 +213,18 @@ Status MemoryEngineBm::GetGvaByRank(uint32_t rank, MemoryEngineMemType type,
         return Status::Memory("BM GVA lookup failed for rank " +
                               std::to_string(rank));
     }
+    return Status::OK();
+}
+
+Status MemoryEngineBm::GetDeviceVa(void *gva, void **deviceVa) const {
+    if (!mJoined || !gva || !deviceVa)
+        return Status::InvalidArgument("Expected a joined pool and a GVA.");
+    if (!mSdma || !mApi.GvaToVa)
+        return Status::NotImplemented("BM device mapping unavailable.");
+    void *va = nullptr;
+    if (mApi.GvaToVa(mHandle, gva, BmMemoryType::LOCAL_DEVICE, &va) || !va)
+        return Status::Memory("No device mapping for this BM address.");
+    *deviceVa = va;
     return Status::OK();
 }
 

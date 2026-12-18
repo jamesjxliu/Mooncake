@@ -12,6 +12,7 @@ using BmHandle = void *;
 using ConfigStoreHandle = void *;
 
 enum class BmMemoryType : uint32_t {
+    LOCAL_DEVICE = 0,
     DEVICE = 2,
     HOST = 3,
 };
@@ -98,6 +99,7 @@ struct BmApi {
     int32_t (*Join)(BmHandle, uint32_t) = nullptr;
     int32_t (*Leave)(BmHandle, uint32_t) = nullptr;
     void *(*GetGvaByRank)(BmHandle, BmMemoryType, uint16_t) = nullptr;
+    int32_t (*GvaToVa)(BmHandle, void *, BmMemoryType, void **) = nullptr;
     uint32_t (*GetLocalRank)() = nullptr;
     int32_t (*BatchCopy)(BmHandle, BmBatchCopyParams *, BmCopyType,
                          uint32_t) = nullptr;

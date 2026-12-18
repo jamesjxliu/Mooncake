@@ -57,6 +57,8 @@ std::optional<BmApi> BmApi::Load() {
     bind("smem_bm_join", api.Join);
     bind("smem_bm_leave", api.Leave);
     bind("smem_bm_ptr_by_mem_type", api.GetGvaByRank);
+    api.GvaToVa = reinterpret_cast<decltype(api.GvaToVa)>(
+        dlsym(api.mLibrary.get(), "smem_bm_gva_to_va"));
     bind("smem_bm_get_rank_id", api.GetLocalRank);
     bind("smem_bm_copy_batch", api.BatchCopy);
     bind("smem_bm_register_user_mem", api.RegisterMemory);

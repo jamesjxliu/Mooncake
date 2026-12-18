@@ -17,6 +17,7 @@ class MemoryEngineBm final : public MemoryEngine {
     Status Leave() override;
     Status GetGvaByRank(uint32_t rank, MemoryEngineMemType type,
                         void **gva) const override;
+    Status GetDeviceVa(void *gva, void **deviceVa) const override;
     uint32_t GetLocalRank() const override;
     Status BatchCopy(
         const std::vector<MemoryEngineCopyEntry> &entries) override;
@@ -32,6 +33,7 @@ class MemoryEngineBm final : public MemoryEngine {
     BmApi mApi;
     const uint32_t mWorldSize;
     BmHandle mHandle = nullptr;
+    bool mSdma = false;
     bool mJoined = false;
 };
 
