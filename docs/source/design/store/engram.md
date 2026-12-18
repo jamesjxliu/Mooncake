@@ -3,8 +3,8 @@
 EngramStore reads immutable tables of opaque byte rows. Models own hashing,
 quantization, scales, projections and distributed communication.
 
-Local CPU/CUDA tables and node-sharded `deepep_rdma` tables share the same
-byte-row lookup contract. The remote backend requires CUDA/NCCL GIN-capable
+Local CPU/CUDA, `memfabric` and node-sharded `deepep_rdma` tables share
+the byte-row lookup contract. The DeepEP backend requires CUDA/NCCL GIN-capable
 owners; CPU-only remote owners are not supported.
 
 ## Table API
@@ -67,6 +67,130 @@ builds also include `_engram_cuda`; CPU builds support the local CPU interface.
 The `deepep_rdma` backend additionally needs PyTorch and the compatible
 DeepEP/NCCL runtime described below; these are not bundled into the wheel.
 
+## Ascend shared Host DRAM (experimental)
+
+The experimental `memfabric` backend uses MemoryEngine backed by
+MemFabric BM on a single Ascend 950 host. Build with `WITH_STORE=ON`,
+`WITH_TE=ON`, `USE_MEMFABRIC=ON` and a matching CANN toolkit. Make
+`libmf_smem.so`, `libmf_hybm_core.so` and the A5 copy extension available
+to the dynamic loader. Install PyTorch and torch_npu. Direct lookup
+also needs Ascend Triton. Select the current NPU before creating a store.
+
+Use a dedicated ConfigStore process. Start one process per owner and wait
+for each `publish_shard` to finish before starting readers. Keep one store
+containing all tables per process. The BM runtime is process-wide. Avoid
+sharing it with other independently managed BM clients. Use a trusted,
+private POSIX directory with `flock` and atomic rename. Each launch needs
+a fresh namespace, including after a crash. Restart the deployment if a
+participant fails. The manifest records table layouts and the actual
+owner rank. Each reader resolves its own mapping after joining.
+
+Example single-host `me.json` for one owner and one reader:
+
+```json
+{
+  "memory_engine": {
+    "server_url": "tcp://127.0.0.1:29557",
+    "world_size": 2,
+    "host_mem_max_gib": 1,
+    "device_mem_max_gib": 0
+  }
+}
+```
+
+Set the same window sizes on all ranks. Count owners and concurrent
+readers in `world_size`, excluding ConfigStore. The backend selects
+DEVICE_SDMA and requires a DRAM-only pool. Each owner contributes a
+single immutable host slice rounded up to GiB at creation. Size the host
+window for the largest shard. Each shard must be nonempty. Readers
+contribute zero pool memory. Compare sample rows to the original
+checkpoint before serving.
+
+```python
+import numpy as np
+import torch
+import torch_npu
+from mooncake import _engram_memory
+from mooncake.engram import EngramStore, EngramStoreConfig
+
+def open_rank(device, shard):
+    torch_npu.npu.set_device(device)
+    config = EngramStoreConfig(
+        backend="memfabric", memory_engine_config="me.json",
+        manifest_dir="/shared/engram", group_size=1, shard_id=shard,
+        max_lookup_rows=4096,
+    )
+    return EngramStore(
+        tables={"head": {"num_rows": 17, "row_bytes": 264}},
+        namespace="checkpoint/layout-v1/launch-001", config=config,
+    )
+
+def server():
+    _engram_memory.start_server("tcp://127.0.0.1:29557")
+    try:
+        input("Stop after the owners and readers have closed.")
+    finally:
+        _engram_memory.stop_server()
+
+def owner():
+    with open_rank(0, 0) as store:
+        store.publish_shard({"head": np.zeros((17, 264), dtype=np.uint8)})
+        input("Ready. Press Enter only after all readers have closed.")
+
+def reader():
+    with open_rank(1, None) as store:
+        ids = torch.tensor([[0], [16]], device="npu", dtype=torch.int64)
+        output = torch.empty((2, 1, 264), device="npu", dtype=torch.uint8)
+        store.lookup(["head"], ids, output, stream=torch.npu.current_stream())
+```
+
+For an immutable single-owner table with 32-byte aligned, 256-byte rows,
+an Ascend 950 reader with Triton and `MF_PROTOCOL=device_sdma` can instead call
+`store.lookup_device("head", ids, output)` with table-relative int32/int64
+NPU IDs shaped `[T,K]` (unit inner stride) and contiguous uint8 NPU output
+shaped `[T,K,256]`. Use a 256-byte table spec in both processes for this call.
+After Join, the reader checks the device addresses at both ends of
+the immutable slice before the first kernel launch. Keep the owner
+alive through reader close. Direct loads run on the current NPU stream without
+CPU ID staging. Order other streams explicitly. All out-of-range IDs leave
+their output rows untouched, so initialize the output if IDs may be invalid.
+Use `lookup` for checked bounds, offsets, multiple owners or strided outputs.
+Reader close drains device work before Leave.
+
+For Ascend graph replay, pass `allow_graph=True` to `lookup_device` in
+eager warmup and during capture. Warm up each table, index dtype, shape,
+stride, buffer alignment and scale allocation before capture. Keep the
+reader, owner, scale tensor and graph inputs and outputs alive until all
+replays have completed. Update IDs in place on the replay stream. Replay
+does not run Python checks. Destroy graphs before closing the reader or
+replacing a table. The default rejects capture.
+
+For quantized signed INT8 rows, pass `scales=` to `lookup_device` to gather
+and dequantize in one kernel. Supply a contiguous NPU uint8 tensor of shape
+`[num_rows, 8]` holding the raw E8M0 exponents (one per 32 values) and a
+separate contiguous BF16 output of shape `[T, K, 256]` on the same NPU.
+Each valid group is multiplied by `2**(exponent - 127)` in float32 before
+conversion to BF16. Use finite scales. Invalid IDs still leave output unchanged.
+
+Run `server()`, `owner()` and `reader()` in separate processes. The positive
+`group_size` counts **owners**, not MemoryEngine ranks. Owner `shard_id=i`
+publishes contiguous CPU uint8 rows `[N*i//group_size, N*(i+1)//group_size)`
+of every table once. Readers omit `shard_id`. The manifest is published
+only after all uploads succeed. A missing manifest fails fast. Close readers
+before owners; an owner close rejected due to active readers can be retried.
+
+The general `lookup` method is **synchronous, eager only**. It accepts NumPy or CPU/NPU tensor
+IDs and writes directly into caller-owned NPU output. Supply a
+torch_npu stream object or omit it for the current stream. ID planning runs
+on CPU. The positive `max_lookup_rows` bounds T 脳 K including masked IDs;
+each synchronous BM batch contains at most 256 rows.
+Discard output if a copy fails. BatchCopy requires eager execution. SSD
+and model decoding are outside this backend. Local and DeepEP defaults are unchanged.
+
+To exercise two devices on a supported host, install the built wheel and
+run `ENGRAM_ME_TEST_CONFIG=/absolute/path/to/me.json python -m pytest -q scripts/test_engram_memfabric.py -k two_npu`
+with `MF_PROTOCOL` set. The test starts its own server on the configured port.
+
 ## Local CUDA execution
 
 Build with `USE_CUDA=ON` (for wheel builds, pass
@@ -120,8 +244,8 @@ calls remain supported; do not mix `config` with explicit legacy local options.
 Under `mooncake-store/src/engram`, `local/` contains the native local CUDA
 implementation. `remote/` contains shared placement and metadata rendezvous;
 `remote/deepep_rdma/` owns DeepEP slot layout, CPU allocation, communication,
-JIT compilation and lookup kernels. Future communication backends can add
-sibling directories without changing the shared coordination code.
+JIT compilation and lookup kernels. `remote/memfabric/` contains the
+MemoryEngine bridge, host shard layout and Ascend gather kernel.
 
 ```python
 from mooncake.engram import EngramStore, EngramStoreConfig
