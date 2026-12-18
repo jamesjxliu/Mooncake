@@ -60,9 +60,19 @@ stage_engram_backend() {
     local engram_source="${source_root}/mooncake-store/src/engram"
     rm -rf "${package_root}/_engram"
     rm -f "${package_root}"/_engram_cuda.*.so
+    rm -f "${package_root}"/_engram_memory.*.so "${package_root}/libmemory_engine.so"
     mkdir -p "${package_root}/_engram"
     cp "${engram_source}/__init__.py" "${package_root}/_engram/"
     cp -R "${engram_source}/remote" "${package_root}/_engram/remote"
+    if cmake_option_enabled WITH_STORE "${build_root}/CMakeCache.txt" &&
+       cmake_option_enabled USE_MEMFABRIC "${build_root}/CMakeCache.txt"; then
+        local memory_extensions=("${build_root}/mooncake-store/src/engram"/_engram_memory.*.so)
+        if [ "${#memory_extensions[@]}" -ne 1 ] || [ ! -f "${memory_extensions[0]}" ]; then
+            echo "Error: build the _engram_memory target first" >&2
+            return 1
+        fi
+        cp "${memory_extensions[0]}" "${build_root}/mooncake-transfer-engine/memory-engine/libmemory_engine.so" "${package_root}/"
+    fi
     if cmake_option_enabled WITH_STORE "${build_root}/CMakeCache.txt" &&
        cmake_option_enabled USE_CUDA "${build_root}/CMakeCache.txt"; then
         local cuda_extensions=("${build_root}/mooncake-store/src/engram/local"/_engram_cuda.*.so)
@@ -419,6 +429,7 @@ cleanup_migrated_python_staging() {
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
+    rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_memory.*.so "${MIGRATED_PYTHON_STAGING_DIR}/libmemory_engine.so"
 }
 trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
 cleanup_migrated_python_staging
