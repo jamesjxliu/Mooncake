@@ -50,6 +50,7 @@ struct FakeMemFabric {
     uint64_t size = 0;
     void *gva = nullptr;
     void *deviceVa = nullptr;
+    void *hostVa = nullptr;
     uint16_t rank = 0;
     BmMemoryType type{};
     std::string serverUrl;
@@ -125,6 +126,10 @@ extern "C" int32_t smem_bm_gva_to_va(BmHandle handle, void *gva,
                                      BmMemoryType type, void **va) {
     EXPECT_EQ(handle, &gMf);
     EXPECT_EQ(gva, gMf.gva);
+    if (type == BmMemoryType::LOCAL_HOST) {
+        *va = gMf.hostVa;
+        return gMf.mappingResult;
+    }
     EXPECT_EQ(type, BmMemoryType::LOCAL_DEVICE);
     ++gMf.mappingCalls;
     *va = gMf.deviceVa;
@@ -241,6 +246,61 @@ TEST_F(MemoryEngineTest, PassesConfiguredWindowsAndContributionsToBm) {
     EXPECT_EQ(gMf.options.localHBMSize, mConfig.deviceMemSizeGiB * GIB);
     EXPECT_FALSE(gMf.options.enable56BitsGva);
     EXPECT_EQ(gMf.options.deploymentMode, BmDeploymentMode::IN_PROCESS);
+}
+
+TEST_F(MemoryEngineTest, StandaloneProviderMapsHostAndProxyContributesNoDram) {
+    mConfig.standalone = true;
+    mConfig.transport = MemoryEngineTransport::DEVICE_URMA;
+    mConfig.maxDeviceMemSizeGiB = 0;
+    mConfig.hostMemSizeGiB = 1;
+    ASSERT_TRUE(Create().ok());
+    EXPECT_EQ(gMf.options.deploymentMode, BmDeploymentMode::STANDALONE);
+    EXPECT_EQ(gMf.options.dataOpType, BmDataOpType::DEVICE_URMA);
+    EXPECT_EQ(gMf.options.flags, 1U << 16);
+    EXPECT_EQ(gMf.options.localDRAMSize, GIB);
+    uint8_t storage{};
+    gMf.gva = gMf.hostVa = &storage;
+    ASSERT_TRUE(mEngine->Join().ok());
+    void *base = nullptr;
+    ASSERT_TRUE(
+        mEngine->GetGvaByRank(LOCAL_RANK, MemoryEngineMemType::HOST, &base)
+            .ok());
+    EXPECT_EQ(base, &storage);
+    mEngine.reset();
+
+    for (auto transport : {MemoryEngineTransport::DEVICE_RDMA,
+                           MemoryEngineTransport::DEVICE_URMA}) {
+        mConfig.transport = transport;
+        mConfig.hostMemSizeGiB = 0;
+        ASSERT_TRUE(Create().ok());
+        EXPECT_EQ(gMf.options.deploymentMode, BmDeploymentMode::STANDALONE);
+        EXPECT_EQ(gMf.options.localDRAMSize, 0U);
+        gMf.mappingResult = ERROR_CODE;
+        ASSERT_TRUE(mEngine->Join().ok());
+        EXPECT_EQ(
+            gMf.options.flags,
+            transport == MemoryEngineTransport::DEVICE_URMA ? 1U << 16 : 0U);
+        mEngine.reset();
+    }
+}
+
+TEST_F(MemoryEngineTest, ProviderRejectsUnmappedOrAliasedHostGva) {
+    mConfig.standalone = true;
+    mConfig.transport = MemoryEngineTransport::DEVICE_URMA;
+    mConfig.maxDeviceMemSizeGiB = 0;
+    mConfig.hostMemSizeGiB = 1;
+    mConfig.maxHostMemSizeGiB = (32 * 1024) / WORLD_SIZE + 1;
+    ASSERT_TRUE(Create().ok());
+    EXPECT_FALSE(gMf.options.enable56BitsGva);
+    uint8_t gva{}, host{};
+    gMf.gva = &gva;
+    gMf.hostVa = &host;
+    EXPECT_TRUE(mEngine->Join().IsMemory());
+    gMf.hostVa = &gva;
+    gMf.mappingResult = ERROR_CODE;
+    EXPECT_TRUE(mEngine->Join().IsMemory());
+    gMf.mappingResult = 0;
+    EXPECT_TRUE(mEngine->Join().ok());
 }
 
 TEST_F(MemoryEngineTest, ZeroContributionPreservesReservedWindows) {

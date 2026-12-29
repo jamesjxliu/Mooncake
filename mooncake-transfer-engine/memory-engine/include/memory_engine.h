@@ -30,6 +30,9 @@ struct MemoryEngineConfig {
     uint32_t hostMemSizeGiB = 0;
     uint32_t deviceMemSizeGiB = 0;
     MemoryEngineTransport transport = MemoryEngineTransport::DEVICE_SDMA;
+    // Standalone providers require a CPU-writable local HOST GVA after
+    // Join. Proxies contribute no DRAM and never dereference peer GVAs.
+    bool standalone = false;
 };
 
 struct MemoryEngineCopyEntry {

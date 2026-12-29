@@ -57,8 +57,14 @@ Status BuildOptions(const MemoryEngineConfig &config,
         static_cast<uint64_t>(config.maxDeviceMemSizeGiB) * GIB;
     options.localDRAMSize = static_cast<uint64_t>(config.hostMemSizeGiB) * GIB;
     options.localHBMSize = static_cast<uint64_t>(config.deviceMemSizeGiB) * GIB;
+    options.deploymentMode = config.standalone ? BmDeploymentMode::STANDALONE
+                                               : BmDeploymentMode::IN_PROCESS;
+    if (config.standalone &&
+        config.transport == MemoryEngineTransport::DEVICE_URMA) {
+        constexpr uint32_t SMEM_BM_FLAG_LOCAL_DEVICE_URMA = 1U << 16;
+        options.flags |= SMEM_BM_FLAG_LOCAL_DEVICE_URMA;
+    }
     options.dramShmFd = -1;
-    options.deploymentMode = BmDeploymentMode::IN_PROCESS;
     return SetTransport(config.transport, options.dataOpType);
 }
 
@@ -72,6 +78,10 @@ Status InitRuntime(const BmApi &api, const MemoryEngineConfig &config) {
                                std::to_string(configRet));
     }
     runtime.startConfigStoreServer = false;
+    if (config.standalone) {
+        constexpr uint32_t SMEM_BM_FLAG_EXCLUSIVE_INIT = 1U << 15;
+        runtime.flags |= SMEM_BM_FLAG_EXCLUSIVE_INIT;
+    }
     if (config.transport == MemoryEngineTransport::DEVICE_RDMA) {
         // AICPU RDMA reads the port from this URL and discovers the NPU IP.
         constexpr char DEFAULT_HCOM_URL[] = "tcp://127.0.0.1:7000";
@@ -146,6 +156,7 @@ Status MemoryEngineMf::Create(const MemoryEngineConfig &config,
                    << ", device GiB: " << config.deviceMemSizeGiB << ".";
         return Status::Memory("Failed to create the BM memory pool.");
     }
+    instance->mProvider = config.standalone && options.localDRAMSize != 0;
     instance->mSdma = config.transport == MemoryEngineTransport::DEVICE_SDMA;
     engine = std::move(instance);
     return Status::OK();
@@ -171,6 +182,21 @@ Status MemoryEngineMf::Join() {
         return Status::Endpoint("BM join failed, ret: " + std::to_string(ret));
     }
     mJoined = true;
+    if (mProvider) {
+        // A wide GVA window can place the provider mapping elsewhere.
+        // Check once before allowing CPU writes through the local GVA.
+        auto *gva = mApi.GetGvaByRank(mHandle, BmMemoryType::HOST,
+                                      static_cast<uint16_t>(GetLocalRank()));
+        void *host = nullptr;
+        if (!gva ||
+            mApi.GvaToVa(mHandle, gva, BmMemoryType::LOCAL_HOST, &host) != 0 ||
+            host != gva) {
+            (void)Leave();
+            return Status::Memory(
+                "Standalone provider requires a CPU-mapped "
+                "local host GVA.");
+        }
+    }
     return Status::OK();
 }
 

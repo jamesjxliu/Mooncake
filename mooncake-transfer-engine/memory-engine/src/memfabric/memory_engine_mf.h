@@ -33,6 +33,7 @@ class MemoryEngineMf final : public MemoryEngine {
     BmApi mApi;
     const uint32_t mWorldSize;
     BmHandle mHandle = nullptr;
+    bool mProvider = false;
     bool mSdma = false;
     bool mJoined = false;
 };

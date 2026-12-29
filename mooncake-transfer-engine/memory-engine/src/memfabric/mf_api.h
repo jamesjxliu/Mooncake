@@ -13,6 +13,7 @@ using ConfigStoreHandle = void *;
 
 enum class BmMemoryType : uint32_t {
     LOCAL_DEVICE = 0,
+    LOCAL_HOST = 1,
     DEVICE = 2,
     HOST = 3,
 };

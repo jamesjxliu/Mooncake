@@ -3,9 +3,8 @@
 EngramStore reads immutable tables of opaque byte rows. Models own hashing,
 quantization, scales, projections and distributed communication.
 
-Local CPU/CUDA tables and node-sharded `deepep_rdma` tables share the same
-byte-row lookup contract. The remote backend requires CUDA/NCCL GIN-capable
-owners; CPU-only remote owners are not supported.
+Local CPU/CUDA tables, `deepep_rdma` on CUDA and `memfabric` on Ascend
+share the same byte-row lookup contract.
 
 ## Table API
 
@@ -113,15 +112,19 @@ process exit. `remove()` is not needed or supported in this mode.
 
 ## Configured backends and remote initialization
 
-`EngramStoreConfig` lives in `mooncake.engram`. It is one flat, immutable
-configuration, validated for its selected `backend`. Existing local constructor
-calls remain supported; do not mix `config` with explicit legacy local options.
+`EngramStoreConfig` validates the options for the selected `backend`.
+Only `backend="local"` uses `local_dir` and `persistent`. Pass these options
+either in `config` or directly to the local constructor.
 
 Under `mooncake-store/src/engram`, `local/` contains the native local CUDA
 implementation. `remote/` contains shared placement and metadata rendezvous;
 `remote/deepep_rdma/` owns DeepEP slot layout, CPU allocation, communication,
-JIT compilation and lookup kernels. Future communication backends can add
-sibling directories without changing the shared coordination code.
+JIT compilation and lookup kernels. `remote/memfabric/` contains the
+MemoryEngine bridge, host shard layout and Ascend gather kernel.
+
+### DeepEP RDMA
+
+The `deepep_rdma` backend requires CUDA/NCCL GIN-capable owners.
 
 ```python
 from mooncake.engram import EngramStore, EngramStoreConfig
@@ -155,8 +158,7 @@ before launching the runtime. The Config accepts an optional `timeout` override
 
 The runtime supplies stable node/model identities, dense local caller numbers,
 matching caller counts, and lookup capacity. Capacity counts every submitted ID
-in `[T,K]`, including masked IDs. These five fields are required for the remote
-backend; local tables do not use them:
+in `[T,K]`, including masked IDs. DeepEP requires the following fields.
 
 | Runtime field | Purpose | Why the runtime supplies it |
 | --- | --- | --- |
@@ -184,9 +186,69 @@ is in-memory Master state; surviving a Master restart is outside this backend.
 The compatibility `populate_shard_and_sync` entry point retains the previous
 explicit HTTP-rendezvous path; configured stores use `populate_and_sync`.
 
-`backend="local"` uses `local_dir` and `persistent`; remote allocations are
-process-lifetime CPU memory and do not use these file settings. Other backend
-names, including the planned MNNVL and UB paths, fail until implemented.
+### MemFabric on Ascend
+
+The `memfabric` backend uses MemoryEngine to share tables in host DRAM.
+Owners publish weights once. Readers fetch only the requested rows into HBM.
+
+Build with `WITH_STORE=ON`, `WITH_TE=ON` and `USE_MEMFABRIC=ON`. Install CANN,
+MemFabric, PyTorch and `torch_npu`. `lookup_device` also requires Ascend Triton.
+
+Set `transport` to `device_rdma` on A2, `device_sdma` on A3 or `device_urma`
+on A5. Use the same table specs and MemoryEngine settings on all ranks.
+
+This A5 example runs ConfigStore, one owner and one reader in separate processes.
+
+```python
+import torch_npu
+from mooncake import _engram_memory
+from mooncake.engram import EngramStore, EngramStoreConfig
+
+engine = {
+    "transport": "device_urma",
+    "server_url": "tcp://127.0.0.1:29557",
+    "owner_endpoints": ["127.0.0.1:29558"],
+    "world_size": 2,
+    "host_mem_max_gib": 1,
+}
+
+def open_store(device, shard_id=None):
+    torch_npu.npu.set_device(device)
+    return EngramStore(
+        tables={"head": {"num_rows": 17, "row_bytes": 256}},
+        config=EngramStoreConfig(
+            backend="memfabric", memory_engine_config=engine,
+            group_size=1, shard_id=shard_id, max_lookup_rows=4096,
+        ),
+    )
+```
+
+1. Start ConfigStore with `_engram_memory.start_server(engine["server_url"])`.
+2. On the owner, call `owner = open_store(0, shard_id=0)`, then
+   `owner.publish_shard({"head": rows})` with contiguous CPU `uint8` rows
+   of shape `[17, 256]`. For INT8 weights, use `weight.view(torch.uint8)`.
+3. After publication, call `reader = open_store(1)` and
+   `reader.lookup_device("head", ids, output)` in the reader process.
+4. Finish graph replays, close readers, close owners, then call
+   `_engram_memory.stop_server()` in the ConfigStore process.
+
+Use one store per process. `group_size` counts owners and `world_size` counts
+owners plus concurrent readers. List one endpoint per owner in shard order
+and size `host_mem_max_gib` for the largest shard. For multiple hosts, use
+reachable addresses on a trusted network. Owner discovery uses unauthenticated TCP.
+
+Use synchronous `lookup` for multiple owners, offsets or checked bounds.
+For one owner and 32-byte aligned, 256-byte rows, `lookup_device` accepts
+table-relative NPU `int32` or `int64` IDs `[T,K]` and contiguous NPU `uint8`
+output `[T,K,256]`. Invalid IDs leave output unchanged. To dequantize INT8
+rows, pass contiguous NPU `uint8` E8M0 scales `[num_rows,8]` via `scales=`
+and supply BF16 output.
+
+- **RDMA and URMA** stage rows on one stream before model graph replay.
+  Keep `lookup_device` outside capture. To batch L tables, pass a tuple of
+  names, IDs `[T,L,K]` and one output per table. Count all IDs toward `max_lookup_rows`.
+- **SDMA** reads mapped DRAM directly. For graph replay, set `allow_graph=True`
+  during both warmup and capture, and keep the captured buffers alive.
 
 ## Model coverage
 
@@ -202,7 +264,7 @@ projections, request history and distributed communication in their own code.
 | Gemma3n / Gemma4 | Per-layer input embedding rows | Direct token indexing, scaling, projection and gating |
 
 The table/row contract keeps model-side interpretation separate from storage.
-The local implementation supports CPU and CUDA lookup. The SGLang remote
+The local implementation supports CPU and CUDA lookup. The SGLang DeepEP
 adapter currently targets Qwen4-Exp and its Qwen3.8 checkpoint family.
 
 ## Verification
@@ -212,6 +274,9 @@ graph replay. Local regression checks cover Config validation, coordinator
 admission, manual conflicts, restart placement, expired owners and generation
 fencing.
 `scripts/bench_engram_store_27b.py` benchmarks the same API against local storage.
+
+Run `pytest -q scripts/test_engram_memfabric.py` for MemFabric shard publication,
+owner discovery and row lookup tests.
 
 The SGLang integration was tested end to end with real weights for all five
 checkpoints in the four families above. Under matched controlled configurations,
